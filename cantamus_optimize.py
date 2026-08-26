@@ -81,6 +81,8 @@ class TransformStats:
     vocal_parts_normalized: int = 0
     tenor_octaves_repaired: int = 0
     dangling_ties_removed: int = 0
+    divisi_rests_written: int = 0
+    chord_divisi_measures_rewritten: int = 0
 
 
 def parse_args() -> argparse.Namespace:
@@ -1029,6 +1031,220 @@ def repair_hidden_rests(root: ET.Element) -> tuple[int, int]:
     return removed, revealed
 
 
+def _rest_values(duration: int, divisions: int) -> list[tuple[int, str, int]]:
+    """Write an exact duration using ordinary and dotted rest values."""
+    candidates = (
+        (divisions * 6, "whole", 1),
+        (divisions * 4, "whole", 0),
+        (divisions * 3, "half", 1),
+        (divisions * 2, "half", 0),
+        (divisions * 3 // 2, "quarter", 1),
+        (divisions, "quarter", 0),
+        (divisions * 3 // 4, "eighth", 1),
+        (divisions // 2, "eighth", 0),
+        (divisions * 3 // 8, "16th", 1),
+        (divisions // 4, "16th", 0),
+        (divisions * 3 // 16, "32nd", 1),
+        (divisions // 8, "32nd", 0),
+        (divisions * 3 // 32, "64th", 1),
+        (divisions // 16, "64th", 0),
+        (divisions * 3 // 64, "128th", 1),
+        (divisions // 32, "128th", 0),
+    )
+    values = sorted({value for value in candidates if value[0] > 0}, reverse=True)
+    result: list[tuple[int, str, int]] = []
+    remaining = duration
+    for value in values:
+        while remaining >= value[0]:
+            result.append(value)
+            remaining -= value[0]
+    if remaining:
+        raise ValueError(
+            f"Cannot write divisi rest duration {duration} with divisions={divisions}"
+        )
+    return result
+
+
+def _make_rest(
+    value: tuple[int, str, int],
+    voice: str,
+    staff: str | None = None,
+) -> ET.Element:
+    duration, note_type, dots = value
+    note = ET.Element("note")
+    ET.SubElement(note, "rest")
+    ET.SubElement(note, "duration").text = str(duration)
+    ET.SubElement(note, "voice").text = voice
+    ET.SubElement(note, "type").text = note_type
+    for _ in range(dots):
+        ET.SubElement(note, "dot")
+    if staff:
+        ET.SubElement(note, "staff").text = staff
+    return note
+
+
+def _forward_voice(items: list[ET.Element], index: int) -> str | None:
+    explicit = items[index].findtext("voice")
+    if explicit:
+        return explicit
+    for item in items[index + 1 :]:
+        if item.tag == "backup":
+            break
+        if item.tag == "note" and item.find("chord") is None:
+            return item.findtext("voice", "1")
+    for item in reversed(items[:index]):
+        if item.tag == "backup":
+            break
+        if item.tag == "note" and item.find("chord") is None:
+            return item.findtext("voice", "1")
+    return None
+
+
+def _pitch_value(note: ET.Element) -> int | None:
+    pitch = note.find("pitch")
+    if pitch is None:
+        return None
+    steps = {"C": 0, "D": 2, "E": 4, "F": 5, "G": 7, "A": 9, "B": 11}
+    step = pitch.findtext("step", "")
+    octave = pitch.findtext("octave")
+    if step not in steps or octave is None:
+        return None
+    alter = int(float(pitch.findtext("alter", "0")))
+    return (int(octave) + 1) * 12 + steps[step] + alter
+
+
+def _set_note_voice(note: ET.Element, voice: str, stem: str) -> None:
+    chord = note.find("chord")
+    if chord is not None:
+        note.remove(chord)
+    voice_node = note.find("voice")
+    if voice_node is None:
+        duration = note.find("duration")
+        voice_node = ET.Element("voice")
+        note.insert(list(note).index(duration) + 1 if duration is not None else 0, voice_node)
+    voice_node.text = voice
+    stem_node = note.find("stem")
+    if stem_node is not None:
+        stem_node.text = stem
+
+
+def _copy_missing_lyrics(target: ET.Element, source: ET.Element) -> None:
+    if target.findall("lyric") or not source.findall("lyric"):
+        return
+    for lyric in source.findall("lyric"):
+        target.append(copy.deepcopy(lyric))
+
+
+def _rewrite_chord_measure(measure: ET.Element, expected: int) -> bool:
+    """Rewrite a safe two-note chord stream as two complete explicit voices."""
+    items = list(measure)
+    notes = [item for item in items if item.tag == "note"]
+    if not any(note.find("chord") is not None for note in notes):
+        return False
+    if any(item.tag in {"backup", "forward"} for item in items):
+        return False
+    if len({note.findtext("voice", "1") for note in notes}) != 1:
+        return False
+    if len({note.findtext("staff", "1") for note in notes}) != 1:
+        return False
+    first = min(items.index(note) for note in notes)
+    last = max(items.index(note) for note in notes)
+    if any(item.tag != "note" for item in items[first : last + 1]):
+        return False
+
+    groups: list[list[ET.Element]] = []
+    for note in notes:
+        if note.find("chord") is None:
+            groups.append([note])
+        elif not groups:
+            return False
+        else:
+            groups[-1].append(note)
+    if any(len(group) > 2 for group in groups):
+        return False
+    if any(
+        len({int(note.findtext("duration", "0")) for note in group}) != 1
+        for group in groups
+    ):
+        return False
+    if sum(int(group[0].findtext("duration", "0")) for group in groups) != expected:
+        return False
+
+    upper_stream: list[ET.Element] = []
+    lower_stream: list[ET.Element] = []
+    for group in groups:
+        if len(group) == 1:
+            upper = copy.deepcopy(group[0])
+            lower = copy.deepcopy(group[0])
+        else:
+            values = [_pitch_value(note) for note in group]
+            if any(value is None for value in values):
+                return False
+            ordered = sorted(
+                zip(values, group),
+                key=lambda item: int(item[0]),
+                reverse=True,
+            )
+            upper = copy.deepcopy(ordered[0][1])
+            lower = copy.deepcopy(ordered[1][1])
+            lyric_source = next(
+                (note for note in group if note.findall("lyric")),
+                group[0],
+            )
+            _copy_missing_lyrics(upper, lyric_source)
+            _copy_missing_lyrics(lower, lyric_source)
+        _set_note_voice(upper, "1", "up")
+        _set_note_voice(lower, "2", "down")
+        upper_stream.append(upper)
+        lower_stream.append(lower)
+
+    backup = ET.Element("backup")
+    ET.SubElement(backup, "duration").text = str(expected)
+    measure[first : last + 1] = upper_stream + [backup] + lower_stream
+    return True
+
+
+def normalize_divisi_notation(root: ET.Element) -> tuple[int, int]:
+    """Use explicit voice1/voice2 notation and replace divisi forwards with rests."""
+    rests_written = 0
+    chord_measures_rewritten = 0
+    for part in root.findall("part"):
+        state: dict[str, int] = {}
+        for measure in part.findall("measure"):
+            expected = measure_length(measure, state)
+            if expected is None:
+                continue
+            if _rewrite_chord_measure(measure, expected):
+                chord_measures_rewritten += 1
+
+            items = list(measure)
+            voices = {
+                note.findtext("voice", "1")
+                for note in measure.findall("note")
+            }
+            if len(voices) < 2:
+                continue
+            divisions = state.get("divisions", 0)
+            if not divisions:
+                continue
+            for index, item in enumerate(items):
+                if item.tag != "forward":
+                    continue
+                voice = _forward_voice(items, index)
+                if not voice or voice not in voices:
+                    continue
+                duration = int(item.findtext("duration", "0"))
+                staff = item.findtext("staff")
+                insertion = list(measure).index(item)
+                rests = [
+                    _make_rest(value, voice, staff)
+                    for value in _rest_values(duration, divisions)
+                ]
+                measure[insertion : insertion + 1] = rests
+                rests_written += len(rests)
+    return rests_written, chord_measures_rewritten
+
+
 def normalize_vocal_parts(root: ET.Element) -> int:
     """Give Sibelius/Cantamus canonical vocal identities without transposing notes."""
     canonical = {
@@ -1450,6 +1666,8 @@ def write_report(
         f"- Identificadores de voces normalizados: {stats.vocal_parts_normalized}.",
         f"- Alturas de tenor corregidas una octava: {stats.tenor_octaves_repaired}.",
         f"- Extremos de ligadura sin pareja eliminados: {stats.dangling_ties_removed}.",
+        f"- Silencios explícitos agregados para completar voces de divisi: {stats.divisi_rests_written}.",
+        f"- Compases con divisi en acordes reescritos como voz 1/voz 2: {stats.chord_divisi_measures_rewritten}.",
         "- Los guiones bajos se conservaron: Cantamus los admite como elisión.",
         "",
         "## Comprobación contra la guía",
@@ -1628,6 +1846,7 @@ def main() -> None:
     hidden_revealed = 0
     if not args.no_ghost_fixes:
         ghost_removed, hidden_revealed = repair_hidden_rests(root)
+    divisi_rests_written, chord_divisi_measures_rewritten = normalize_divisi_notation(root)
     tenor_octaves_repaired = repair_tenor_octave(root)
     tempo_added = ensure_initial_tempo(root, 100)
     reference_measures = parts[0].findall("measure")
@@ -1648,6 +1867,8 @@ def main() -> None:
     stats.default_tempo_added = tempo_added
     stats.ghost_rests_removed = ghost_removed
     stats.hidden_rests_revealed = hidden_revealed
+    stats.divisi_rests_written = divisi_rests_written
+    stats.chord_divisi_measures_rewritten = chord_divisi_measures_rewritten
     stats.tenor_octaves_repaired = tenor_octaves_repaired
     stats.dangling_ties_removed = repair_dangling_ties(root)
     if bilingual_config:
@@ -1702,6 +1923,8 @@ def main() -> None:
         f" hidden_rests_revealed={stats.hidden_rests_revealed}"
         f" tenor_octaves_repaired={stats.tenor_octaves_repaired}"
         f" dangling_ties_removed={stats.dangling_ties_removed}"
+        f" divisi_rests_written={stats.divisi_rests_written}"
+        f" chord_divisi_measures_rewritten={stats.chord_divisi_measures_rewritten}"
     )
     print(f"output={args.output}")
     print(f"report={report_path}")

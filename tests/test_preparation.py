@@ -89,6 +89,44 @@ class PreparationRulesTest(unittest.TestCase):
         self.assertIsNotNone(required)
         self.assertIsNone(required.get("print-object"))
 
+    def test_divisi_forwards_are_rewritten_as_explicit_rests(self):
+        root = ET.fromstring("""
+          <score-partwise><part-list><score-part id="P1"><part-name>Alto</part-name></score-part></part-list>
+          <part id="P1"><measure number="1">
+            <attributes><divisions>4</divisions><time><beats>4</beats><beat-type>4</beat-type></time></attributes>
+            <note><pitch><step>C</step><octave>4</octave></pitch><duration>16</duration><voice>1</voice><type>whole</type></note>
+            <backup><duration>16</duration></backup>
+            <forward><duration>4</duration></forward>
+            <note><pitch><step>E</step><octave>4</octave></pitch><duration>12</duration><voice>2</voice><type>half</type><dot/></note>
+          </measure></part></score-partwise>
+        """)
+        self.assertEqual(MODULE.normalize_divisi_notation(root), (1, 0))
+        self.assertFalse(root.findall(".//forward"))
+        rest = root.find(".//note[rest]")
+        self.assertEqual(rest.findtext("duration"), "4")
+        self.assertEqual(rest.findtext("voice"), "2")
+        self.assertEqual(MODULE.audit(root)["incomplete_divisi_voices"], [])
+
+    def test_two_note_chords_are_rewritten_as_two_complete_voices(self):
+        root = ET.fromstring("""
+          <score-partwise><part-list><score-part id="P1"><part-name>Alto</part-name></score-part></part-list>
+          <part id="P1"><measure number="1">
+            <attributes><divisions>4</divisions><time><beats>4</beats><beat-type>4</beat-type></time></attributes>
+            <note><pitch><step>C</step><octave>4</octave></pitch><duration>8</duration><voice>1</voice><type>half</type><lyric><text>la</text></lyric></note>
+            <note><chord/><pitch><step>E</step><octave>4</octave></pitch><duration>8</duration><voice>1</voice><type>half</type></note>
+            <note><pitch><step>G</step><octave>4</octave></pitch><duration>8</duration><voice>1</voice><type>half</type><lyric><text>luz</text></lyric></note>
+          </measure></part></score-partwise>
+        """)
+        self.assertEqual(MODULE.normalize_divisi_notation(root), (0, 1))
+        self.assertFalse(root.findall(".//chord"))
+        self.assertEqual(
+            MODULE.note_duration_by_voice(root.find("part/measure")),
+            {"1": 16, "2": 16},
+        )
+        voice_two = [note for note in root.findall(".//note") if note.findtext("voice") == "2"]
+        self.assertEqual([note.findtext("pitch/step") for note in voice_two], ["C", "G"])
+        self.assertEqual([note.findtext("lyric/text") for note in voice_two], ["la", "luz"])
+
     def test_vocal_identity_fix_preserves_display_name_and_pitch(self):
         root = score([("P1", "tenor", ""), ("P2", "bajo", "")])
         before = [node.text for node in root.findall(".//pitch/octave")]

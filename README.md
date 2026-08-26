@@ -24,6 +24,7 @@ Quien no quiera utilizar Python ni la línea de comandos puede usar la [aplicaci
 - Revisa los silencios invisibles que suelen quedar después de Audiveris/MuseScore: elimina sólo los que sobran con certeza y vuelve visibles los que completan el compás.
 - Normaliza soprano, alto, tenor y bajo como instrumentos vocales para evitar que Sibelius interprete las voces graves como instrumentos transpositores.
 - Comprueba las claves de tenor y bajo. Si una clave de tenor con 8 hace que sus alturas MusicXML queden por debajo del bajo, sube los `<pitch>` del tenor una octava; los casos no demostrables sólo se informan.
+- Normaliza los divisi seguros a notación de voz 1/voz 2. Convierte los huecos codificados como desplazamientos (`forward`) en silencios explícitos para completar ambas voces durante todo el compás, y reescribe los acordes de dos notas como dos voces cuando el compás puede reconstruirse sin ambigüedad.
 
 Una sinalefa une en una sola emisión vocal la vocal final de una palabra y la vocal inicial de la siguiente. En este flujo, el guion bajo dentro de la letra —por ejemplo, `y_al`— representa explícitamente esa unión para Cantamus.
 
