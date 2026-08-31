@@ -10,14 +10,14 @@ Quien no quiera utilizar Python ni la línea de comandos puede usar la [aplicaci
 
 ## Qué hace
 
-- Despliega repeticiones simples y casillas de primera y segunda vez.
+- Despliega repeticiones, casillas y recorridos convencionales D.C./D.S. con Fine, Segno o Coda.
 - Coloca una única estrofa en cada pasada musical.
-- Elimina letras duplicadas producidas por algunos exportadores.
+- Elimina letras duplicadas y resuelve residuos conflictivos habituales de la exportación de Sibelius.
 - Conserva los guiones bajos aceptados como elisiones por Cantamus.
 - Detecta separadores de sinalefa mal formados.
 - Compara el silabeo alineado entre las voces y señala diferencias para revisar.
 - Informa nombres de partes, tempo, idioma, divisi, grupos irregulares y notas que podrían sonar con «ah».
-- No modifica automáticamente una letra cuando el resultado es ambiguo.
+- Informa cuántos conflictos de exportación de letra resolvió automáticamente.
 - Ofrece un flujo bilingüe optativo con vista previa editable y confirmación individual.
 - Reconoce indicaciones «swing» o «con swing» y escribe 4/4 como 12/8 y 2/4 como 6/8.
 - Si no hay tempo, agrega negra = 100 en compás simple o negra con puntillo = 100 en compuesto.
@@ -100,7 +100,7 @@ Antes de modificar cada sílaba, el script verifica parte, compás, nota, verso 
 
 ## Límites y revisión final
 
-El script despliega repeticiones secuenciales simples y casillas numeradas. Si encuentra navegación mediante D.C., D.S. o Coda, letras incompatibles con las pasadas disponibles o una estructura circular, se detiene para evitar inventar música o texto.
+El script despliega repeticiones secuenciales, casillas numeradas y un recorrido convencional D.C. o D.S. Reconoce Fine, Segno y Coda tanto por los atributos MusicXML como por las indicaciones de texto habituales. Sólo se detiene si encuentra más de un salto incompatible, no puede determinar el destino del Segno o la estructura es circular.
 
 Antes de subir el resultado a Cantamus, conviene abrirlo en MuseScore u otro editor compatible, reproducirlo completo y revisar especialmente las sinalefas, los melismas, las notas sin letra y cualquier advertencia de octava. El preparador nunca cambia automáticamente la altura de tenor o bajo cuando la clave y la tesitura no permiten demostrar la corrección.
 

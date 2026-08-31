@@ -59,6 +59,42 @@ def score(parts: list[tuple[str, str, str]]) -> ET.Element:
 
 
 class PreparationRulesTest(unittest.TestCase):
+    def test_dc_al_fine_is_unfolded_and_stops_at_fine_on_second_pass(self):
+        measures = ET.fromstring("""
+          <part>
+            <measure number="1"/><measure number="2"/>
+            <measure number="3"><direction><direction-type><words>Fine</words></direction-type><sound fine="yes"/></direction></measure>
+            <measure number="4"/>
+            <measure number="5"><direction><direction-type><words>D.C. al Fine</words></direction-type><sound dacapo="yes"/></direction></measure>
+          </part>
+        """).findall("measure")
+        playback = MODULE.build_playback_order(measures)
+        self.assertEqual([item.source_index for item in playback], [0, 1, 2, 3, 4, 0, 1, 2])
+        self.assertEqual([item.repeat_pass for item in playback], [1, 1, 1, 1, 1, 2, 2, 2])
+
+    def test_ds_is_unfolded_from_the_segno(self):
+        measures = ET.fromstring("""
+          <part>
+            <measure number="1"/>
+            <measure number="2"><direction><direction-type><segno/></direction-type><sound segno="S1"/></direction></measure>
+            <measure number="3"/><measure number="4"/>
+            <measure number="5"><direction><direction-type><words>D.S.</words></direction-type><sound dalsegno="S1"/></direction></measure>
+          </part>
+        """).findall("measure")
+        playback = MODULE.build_playback_order(measures)
+        self.assertEqual([item.source_index for item in playback], [0, 1, 2, 3, 4, 1, 2, 3, 4])
+
+    def test_conflicting_sibelius_lyric_fragments_are_resolved(self):
+        note = ET.fromstring("""
+          <note><lyric number="part1verse1"><text>l</text></lyric>
+          <lyric number="part1verse1"><text>a</text></lyric></note>
+        """)
+        stats = MODULE.TransformStats()
+        MODULE.choose_single_lyric(note, 1, stats)
+        self.assertEqual(note.findtext("lyric/text"), "a")
+        self.assertEqual(len(note.findall("lyric")), 1)
+        self.assertEqual(stats.conflicting_lyrics_resolved, 1)
+
     def test_swing_mark_in_one_part_converts_all_parts_and_sets_compound_tempo(self):
         root = score([("P1", "soprano", ""), ("P2", "tenor", "")])
         self.assertEqual(MODULE.convert_marked_swing(root), 1)

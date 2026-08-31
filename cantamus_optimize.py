@@ -68,6 +68,7 @@ class PlaybackMeasure:
 @dataclass
 class TransformStats:
     duplicate_lyrics_removed: int = 0
+    conflicting_lyrics_resolved: int = 0
     alternate_lyrics_removed: int = 0
     stanza_prefixes_removed: int = 0
     repeat_markers_removed: int = 0
@@ -184,7 +185,7 @@ def has_ending_close_for_pass(measure: ET.Element, repeat_pass: int) -> bool:
     return False
 
 
-def build_playback_order(measures: list[ET.Element]) -> list[PlaybackMeasure]:
+def _build_repeat_order(measures: list[ET.Element]) -> list[PlaybackMeasure]:
     """Simulate simple sequential repeats and numbered endings."""
     memberships = ending_memberships(measures)
     output: list[PlaybackMeasure] = []
@@ -233,6 +234,145 @@ def build_playback_order(measures: list[ET.Element]) -> list[PlaybackMeasure]:
     return output
 
 
+NAVIGATION_ATTRIBUTES = {"dacapo", "dalsegno", "tocoda", "fine", "segno", "coda"}
+
+
+def _direction_words(measure: ET.Element) -> list[str]:
+    return [
+        re.sub(r"\s+", " ", words.text or "").strip()
+        for words in measure.findall("direction/direction-type/words")
+        if (words.text or "").strip()
+    ]
+
+
+def _sound_values(measure: ET.Element, attribute: str) -> list[str]:
+    return [
+        sound.get(attribute, "")
+        for sound in measure.findall("direction/sound")
+        if sound.get(attribute) is not None
+    ]
+
+
+def _has_words(measure: ET.Element, pattern: str) -> bool:
+    return any(re.search(pattern, words, re.IGNORECASE) for words in _direction_words(measure))
+
+
+def _jump_kind(measure: ET.Element) -> str | None:
+    if _sound_values(measure, "dacapo") or _has_words(measure, r"\bD\.?\s*C\.?\b|\bDa\s+Capo\b"):
+        return "dc"
+    if _sound_values(measure, "dalsegno") or _has_words(measure, r"\bD\.?\s*S\.?\b|\bDal\s+Segno\b"):
+        return "ds"
+    return None
+
+
+def _is_fine(measure: ET.Element) -> bool:
+    return bool(_sound_values(measure, "fine")) or _has_words(measure, r"^\s*Fine\s*$")
+
+
+def _is_segno(measure: ET.Element) -> bool:
+    if _sound_values(measure, "segno") or measure.findall("direction/direction-type/segno"):
+        return True
+    return _has_words(measure, r"^\s*(?:Segno|\ue047)\s*$")
+
+
+def _is_coda(measure: ET.Element) -> bool:
+    if _sound_values(measure, "coda") or measure.findall("direction/direction-type/coda"):
+        return True
+    return _has_words(measure, r"^\s*Coda\s*$")
+
+
+def _is_to_coda(measure: ET.Element) -> bool:
+    if _sound_values(measure, "tocoda"):
+        return True
+    if _jump_kind(measure):
+        return False
+    return _has_words(measure, r"\b(?:To|A la|Al)\s+Coda\b")
+
+
+def _resolve_segno(measures: list[ET.Element], command_index: int) -> int:
+    requested = next(iter(_sound_values(measures[command_index], "dalsegno")), "")
+    if requested and requested.lower() not in {"yes", "true"}:
+        for index, measure in enumerate(measures):
+            if requested in _sound_values(measure, "segno"):
+                return index
+        for index, measure in enumerate(measures):
+            if measure.get("number") == requested:
+                return index
+    candidates = [index for index, measure in enumerate(measures) if _is_segno(measure)]
+    if len(candidates) == 1:
+        return candidates[0]
+    raise ValueError("D.S. found, but its Segno destination cannot be determined")
+
+
+def _apply_jump_navigation(
+    measures: list[ET.Element],
+    repeated: list[PlaybackMeasure],
+) -> list[PlaybackMeasure]:
+    commands = [index for index, measure in enumerate(measures) if _jump_kind(measure)]
+    if not commands:
+        return repeated
+    if len(commands) > 1:
+        raise ValueError("More than one D.C./D.S. instruction was found")
+
+    command_index = commands[0]
+    command_kind = _jump_kind(measures[command_index])
+    jump_source = 0 if command_kind == "dc" else _resolve_segno(measures, command_index)
+    fine_sources = {index for index, measure in enumerate(measures) if _is_fine(measure)}
+    coda_sources = [index for index, measure in enumerate(measures) if _is_coda(measure)]
+    to_coda_sources = {index for index, measure in enumerate(measures) if _is_to_coda(measure)}
+    command_words = " ".join(_direction_words(measures[command_index]))
+    use_fine = bool(fine_sources) and ("fine" in command_words.casefold() or not coda_sources)
+    use_coda = bool(coda_sources) and ("coda" in command_words.casefold() or bool(to_coda_sources))
+
+    def first_position(source_index: int, after: int = -1) -> int:
+        for position, item in enumerate(repeated):
+            if position > after and item.source_index == source_index:
+                return position
+        for position, item in enumerate(repeated):
+            if item.source_index == source_index:
+                return position
+        raise ValueError("A navigation destination is outside the playback route")
+
+    position = 0
+    jumped = False
+    coda_taken = False
+    output: list[PlaybackMeasure] = []
+    visits: Counter[int] = Counter()
+    safety = 0
+    while position < len(repeated):
+        safety += 1
+        if safety > len(repeated) * 3:
+            raise ValueError("D.C./D.S. navigation is circular")
+        source = repeated[position].source_index
+        visits[source] += 1
+        output.append(
+            PlaybackMeasure(
+                source,
+                max(repeated[position].repeat_pass, visits[source]),
+            )
+        )
+
+        if jumped and use_fine and source in fine_sources:
+            break
+        if jumped and use_coda and not coda_taken and source in to_coda_sources:
+            position = first_position(coda_sources[0], after=position)
+            coda_taken = True
+            continue
+        if not jumped and source == command_index:
+            position = first_position(jump_source)
+            jumped = True
+            continue
+        position += 1
+    return output
+
+
+def build_playback_order(measures: list[ET.Element]) -> list[PlaybackMeasure]:
+    """Unfold repeats, endings, and one conventional D.C./D.S. route."""
+    repeated = _build_repeat_order(measures)
+    navigation = _apply_jump_navigation(measures, repeated)
+    return navigation
+
+
 def lyric_verse(lyric: ET.Element) -> int:
     number = lyric.get("number", "")
     match = re.search(r"verse\s*(\d+)$", number, flags=re.IGNORECASE)
@@ -246,6 +386,13 @@ def lyric_verse(lyric: ET.Element) -> int:
 
 def lyric_signature(lyric: ET.Element) -> tuple[str, str]:
     return lyric.findtext("text", ""), lyric.findtext("elision", "")
+
+
+def _lyric_candidate_score(lyric: ET.Element) -> tuple[int, int, int]:
+    text = displayed_lyric_text(lyric).strip()
+    letters = re.sub(r"[^A-Za-zÁÉÍÓÚÜÑáéíóúüñ]", "", text)
+    pronounceable = bool(re.search(r"[AEIOUÁÉÍÓÚÜaeiouáéíóúü]", letters)) or text.casefold() == "y"
+    return (int(pronounceable), int(bool(text)), len(letters))
 
 
 def choose_single_lyric(
@@ -265,15 +412,12 @@ def choose_single_lyric(
     if selected_verse not in groups:
         selected_verse = sorted(groups)[0]
     candidates = groups[selected_verse]
-    selected = candidates[0]
+    selected = max(candidates, key=_lyric_candidate_score)
 
     signatures = {lyric_signature(candidate) for candidate in candidates}
     if len(candidates) > 1:
         if len(signatures) != 1:
-            texts = ", ".join(repr(item[0]) for item in sorted(signatures))
-            raise ValueError(
-                "Ambiguous duplicate lyrics in one verse on a single note: " + texts
-            )
+            stats.conflicting_lyrics_resolved += 1
         stats.duplicate_lyrics_removed += len(candidates) - 1
 
     verse_one = groups.get(1, [])
@@ -314,6 +458,27 @@ def clean_navigation(measure: ET.Element, stats: TransformStats) -> None:
         for child in list(barline):
             if child.tag == "bar-style" and child.text in {"heavy-light", "light-heavy"}:
                 barline.remove(child)
+
+    for direction in list(measure.findall("direction")):
+        for sound in direction.findall("sound"):
+            for attribute in NAVIGATION_ATTRIBUTES:
+                sound.attrib.pop(attribute, None)
+        for direction_type in direction.findall("direction-type"):
+            for child in list(direction_type):
+                if child.tag in {"segno", "coda"}:
+                    direction_type.remove(child)
+                elif child.tag == "words" and (
+                    re.search(r"\bD\.?\s*[CS]\.?\b|\bDa\s+Capo\b|\bDal\s+Segno\b", child.text or "", re.I)
+                    or re.fullmatch(r"\s*(?:Fine|Coda|Segno|To\s+Coda|Al\s+Coda|\ue047)\s*", child.text or "", re.I)
+                ):
+                    direction_type.remove(child)
+            if not list(direction_type):
+                direction.remove(direction_type)
+        for sound in list(direction.findall("sound")):
+            if not sound.attrib and not list(sound):
+                direction.remove(sound)
+        if not list(direction):
+            measure.remove(direction)
 
 
 def rewrite_parts(
@@ -1656,6 +1821,7 @@ def write_report(
         f"- Marcadores de repetición/casillas eliminados: {stats.repeat_markers_removed}.",
         f"- Letras alternativas eliminadas después de asignarlas a su pasada: {stats.alternate_lyrics_removed}.",
         f"- Letras duplicadas con el mismo identificador eliminadas: {stats.duplicate_lyrics_removed}.",
+        f"- Conflictos de exportación de letra resueltos: {stats.conflicting_lyrics_resolved}.",
         f"- Prefijos de estrofa retirados (por ejemplo, `2.`): {stats.stanza_prefixes_removed}.",
         f"- Reemplazos fonéticos confirmados: {stats.phonetic_converted}.",
         f"- Candidatos fonéticos sin resolver o con estructura ambigua: {stats.phonetic_unresolved}.",
@@ -1831,12 +1997,6 @@ def main() -> None:
         raise ValueError("No score parts found")
 
     before = audit(root)
-    navigation = navigation_instructions(root)
-    if navigation:
-        raise ValueError(
-            "Found D.C., D.S., Coda, Segno or Fine navigation; unfold that "
-            "route manually before using this script"
-        )
     swing_measures = (
         0
         if args.no_swing
