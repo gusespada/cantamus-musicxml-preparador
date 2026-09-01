@@ -1,6 +1,6 @@
 # Preparador de MusicXML para Cantamus
 
-Este script prepara partituras MusicXML para Cantamus: despliega repeticiones y casillas, separa las estrofas que aparecen simultáneamente y genera un informe con posibles problemas de letra, sinalefas, divisi, tempo e idioma. Todo el procesamiento ocurre en la computadora del usuario; la partitura no se envía a ningún servidor.
+Este script prepara partituras MusicXML para Cantamus: acepta archivos `.musicxml`, `.xml` y `.mxl` comprimidos por MuseScore, despliega repeticiones y casillas, separa las estrofas que aparecen simultáneamente y genera un informe con posibles problemas de letra, sinalefas, divisi, tempo e idioma. Todo el procesamiento ocurre en la computadora del usuario; la partitura no se envía a ningún servidor.
 
 > Proyecto independiente y no oficial. Cantamus y MusicXML pertenecen a sus respectivos titulares.
 

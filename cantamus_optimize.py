@@ -17,6 +17,7 @@ import csv
 import json
 import re
 import xml.etree.ElementTree as ET
+import zipfile
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 from fractions import Fraction
@@ -90,7 +91,7 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Prepare a MusicXML file for Cantamus and write an audit report."
     )
-    parser.add_argument("input", type=Path, help="Source .musicxml or .xml file")
+    parser.add_argument("input", type=Path, help="Source .musicxml, .xml or compressed .mxl file")
     parser.add_argument("output", type=Path, help="Optimized uncompressed MusicXML")
     parser.add_argument(
         "--report",
@@ -135,6 +136,41 @@ def parse_args() -> argparse.Namespace:
 
 def parse_tree(path: Path) -> ET.ElementTree:
     parser = ET.XMLParser(target=ET.TreeBuilder(insert_comments=True))
+    if path.suffix.casefold() == ".mxl":
+        try:
+            with zipfile.ZipFile(path) as archive:
+                names = archive.namelist()
+                by_lower = {name.casefold(): name for name in names}
+                score_name: str | None = None
+                container_name = by_lower.get("meta-inf/container.xml")
+                if container_name:
+                    container = ET.fromstring(archive.read(container_name))
+                    rootfile = next(
+                        (
+                            element
+                            for element in container.iter()
+                            if element.tag.rsplit("}", 1)[-1] == "rootfile"
+                        ),
+                        None,
+                    )
+                    declared = rootfile.get("full-path") if rootfile is not None else None
+                    if declared in names:
+                        score_name = declared
+                if score_name is None:
+                    score_name = next(
+                        (
+                            name
+                            for name in names
+                            if not name.casefold().startswith("meta-inf/")
+                            and name.casefold().endswith((".musicxml", ".xml"))
+                        ),
+                        None,
+                    )
+                if score_name is None:
+                    raise ValueError("The .mxl archive does not contain a MusicXML score")
+                return ET.ElementTree(ET.fromstring(archive.read(score_name), parser=parser))
+        except zipfile.BadZipFile as error:
+            raise ValueError("The .mxl file is damaged or is not a valid compressed MusicXML file") from error
     return ET.parse(path, parser=parser)
 
 

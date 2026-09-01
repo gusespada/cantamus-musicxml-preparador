@@ -1,7 +1,9 @@
 import importlib.util
 import sys
+import tempfile
 import unittest
 import xml.etree.ElementTree as ET
+import zipfile
 from pathlib import Path
 
 
@@ -59,6 +61,22 @@ def score(parts: list[tuple[str, str, str]]) -> ET.Element:
 
 
 class PreparationRulesTest(unittest.TestCase):
+    def test_musescore_mxl_is_read_from_its_declared_rootfile(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "score.mxl"
+            with zipfile.ZipFile(source, "w") as archive:
+                archive.writestr(
+                    "META-INF/container.xml",
+                    '<container><rootfiles><rootfile full-path="score.xml"/></rootfiles></container>',
+                )
+                archive.writestr(
+                    "score.xml",
+                    '<score-partwise><part-list/><part id="P1"><measure number="1"/></part></score-partwise>',
+                )
+            root = MODULE.parse_tree(source).getroot()
+            self.assertEqual(root.tag, "score-partwise")
+            self.assertEqual(root.find("part/measure").get("number"), "1")
+
     def test_dc_al_fine_is_unfolded_and_stops_at_fine_on_second_pass(self):
         measures = ET.fromstring("""
           <part>
