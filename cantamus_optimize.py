@@ -17,6 +17,7 @@ import csv
 import json
 import re
 import xml.etree.ElementTree as ET
+import zipfile
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 from fractions import Fraction
@@ -68,6 +69,7 @@ class PlaybackMeasure:
 @dataclass
 class TransformStats:
     duplicate_lyrics_removed: int = 0
+    conflicting_lyrics_resolved: int = 0
     alternate_lyrics_removed: int = 0
     stanza_prefixes_removed: int = 0
     repeat_markers_removed: int = 0
@@ -81,13 +83,15 @@ class TransformStats:
     vocal_parts_normalized: int = 0
     tenor_octaves_repaired: int = 0
     dangling_ties_removed: int = 0
+    divisi_rests_written: int = 0
+    chord_divisi_measures_rewritten: int = 0
 
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Prepare a MusicXML file for Cantamus and write an audit report."
     )
-    parser.add_argument("input", type=Path, help="Source .musicxml or .xml file")
+    parser.add_argument("input", type=Path, help="Source .musicxml, .xml or compressed .mxl file")
     parser.add_argument("output", type=Path, help="Optimized uncompressed MusicXML")
     parser.add_argument(
         "--report",
@@ -132,6 +136,41 @@ def parse_args() -> argparse.Namespace:
 
 def parse_tree(path: Path) -> ET.ElementTree:
     parser = ET.XMLParser(target=ET.TreeBuilder(insert_comments=True))
+    if path.suffix.casefold() == ".mxl":
+        try:
+            with zipfile.ZipFile(path) as archive:
+                names = archive.namelist()
+                by_lower = {name.casefold(): name for name in names}
+                score_name: str | None = None
+                container_name = by_lower.get("meta-inf/container.xml")
+                if container_name:
+                    container = ET.fromstring(archive.read(container_name))
+                    rootfile = next(
+                        (
+                            element
+                            for element in container.iter()
+                            if element.tag.rsplit("}", 1)[-1] == "rootfile"
+                        ),
+                        None,
+                    )
+                    declared = rootfile.get("full-path") if rootfile is not None else None
+                    if declared in names:
+                        score_name = declared
+                if score_name is None:
+                    score_name = next(
+                        (
+                            name
+                            for name in names
+                            if not name.casefold().startswith("meta-inf/")
+                            and name.casefold().endswith((".musicxml", ".xml"))
+                        ),
+                        None,
+                    )
+                if score_name is None:
+                    raise ValueError("The .mxl archive does not contain a MusicXML score")
+                return ET.ElementTree(ET.fromstring(archive.read(score_name), parser=parser))
+        except zipfile.BadZipFile as error:
+            raise ValueError("The .mxl file is damaged or is not a valid compressed MusicXML file") from error
     return ET.parse(path, parser=parser)
 
 
@@ -182,7 +221,7 @@ def has_ending_close_for_pass(measure: ET.Element, repeat_pass: int) -> bool:
     return False
 
 
-def build_playback_order(measures: list[ET.Element]) -> list[PlaybackMeasure]:
+def _build_repeat_order(measures: list[ET.Element]) -> list[PlaybackMeasure]:
     """Simulate simple sequential repeats and numbered endings."""
     memberships = ending_memberships(measures)
     output: list[PlaybackMeasure] = []
@@ -231,6 +270,145 @@ def build_playback_order(measures: list[ET.Element]) -> list[PlaybackMeasure]:
     return output
 
 
+NAVIGATION_ATTRIBUTES = {"dacapo", "dalsegno", "tocoda", "fine", "segno", "coda"}
+
+
+def _direction_words(measure: ET.Element) -> list[str]:
+    return [
+        re.sub(r"\s+", " ", words.text or "").strip()
+        for words in measure.findall("direction/direction-type/words")
+        if (words.text or "").strip()
+    ]
+
+
+def _sound_values(measure: ET.Element, attribute: str) -> list[str]:
+    return [
+        sound.get(attribute, "")
+        for sound in measure.findall("direction/sound")
+        if sound.get(attribute) is not None
+    ]
+
+
+def _has_words(measure: ET.Element, pattern: str) -> bool:
+    return any(re.search(pattern, words, re.IGNORECASE) for words in _direction_words(measure))
+
+
+def _jump_kind(measure: ET.Element) -> str | None:
+    if _sound_values(measure, "dacapo") or _has_words(measure, r"\bD\.?\s*C\.?\b|\bDa\s+Capo\b"):
+        return "dc"
+    if _sound_values(measure, "dalsegno") or _has_words(measure, r"\bD\.?\s*S\.?\b|\bDal\s+Segno\b"):
+        return "ds"
+    return None
+
+
+def _is_fine(measure: ET.Element) -> bool:
+    return bool(_sound_values(measure, "fine")) or _has_words(measure, r"^\s*Fine\s*$")
+
+
+def _is_segno(measure: ET.Element) -> bool:
+    if _sound_values(measure, "segno") or measure.findall("direction/direction-type/segno"):
+        return True
+    return _has_words(measure, r"^\s*(?:Segno|\ue047)\s*$")
+
+
+def _is_coda(measure: ET.Element) -> bool:
+    if _sound_values(measure, "coda") or measure.findall("direction/direction-type/coda"):
+        return True
+    return _has_words(measure, r"^\s*Coda\s*$")
+
+
+def _is_to_coda(measure: ET.Element) -> bool:
+    if _sound_values(measure, "tocoda"):
+        return True
+    if _jump_kind(measure):
+        return False
+    return _has_words(measure, r"\b(?:To|A la|Al)\s+Coda\b")
+
+
+def _resolve_segno(measures: list[ET.Element], command_index: int) -> int:
+    requested = next(iter(_sound_values(measures[command_index], "dalsegno")), "")
+    if requested and requested.lower() not in {"yes", "true"}:
+        for index, measure in enumerate(measures):
+            if requested in _sound_values(measure, "segno"):
+                return index
+        for index, measure in enumerate(measures):
+            if measure.get("number") == requested:
+                return index
+    candidates = [index for index, measure in enumerate(measures) if _is_segno(measure)]
+    if len(candidates) == 1:
+        return candidates[0]
+    raise ValueError("D.S. found, but its Segno destination cannot be determined")
+
+
+def _apply_jump_navigation(
+    measures: list[ET.Element],
+    repeated: list[PlaybackMeasure],
+) -> list[PlaybackMeasure]:
+    commands = [index for index, measure in enumerate(measures) if _jump_kind(measure)]
+    if not commands:
+        return repeated
+    if len(commands) > 1:
+        raise ValueError("More than one D.C./D.S. instruction was found")
+
+    command_index = commands[0]
+    command_kind = _jump_kind(measures[command_index])
+    jump_source = 0 if command_kind == "dc" else _resolve_segno(measures, command_index)
+    fine_sources = {index for index, measure in enumerate(measures) if _is_fine(measure)}
+    coda_sources = [index for index, measure in enumerate(measures) if _is_coda(measure)]
+    to_coda_sources = {index for index, measure in enumerate(measures) if _is_to_coda(measure)}
+    command_words = " ".join(_direction_words(measures[command_index]))
+    use_fine = bool(fine_sources) and ("fine" in command_words.casefold() or not coda_sources)
+    use_coda = bool(coda_sources) and ("coda" in command_words.casefold() or bool(to_coda_sources))
+
+    def first_position(source_index: int, after: int = -1) -> int:
+        for position, item in enumerate(repeated):
+            if position > after and item.source_index == source_index:
+                return position
+        for position, item in enumerate(repeated):
+            if item.source_index == source_index:
+                return position
+        raise ValueError("A navigation destination is outside the playback route")
+
+    position = 0
+    jumped = False
+    coda_taken = False
+    output: list[PlaybackMeasure] = []
+    visits: Counter[int] = Counter()
+    safety = 0
+    while position < len(repeated):
+        safety += 1
+        if safety > len(repeated) * 3:
+            raise ValueError("D.C./D.S. navigation is circular")
+        source = repeated[position].source_index
+        visits[source] += 1
+        output.append(
+            PlaybackMeasure(
+                source,
+                max(repeated[position].repeat_pass, visits[source]),
+            )
+        )
+
+        if jumped and use_fine and source in fine_sources:
+            break
+        if jumped and use_coda and not coda_taken and source in to_coda_sources:
+            position = first_position(coda_sources[0], after=position)
+            coda_taken = True
+            continue
+        if not jumped and source == command_index:
+            position = first_position(jump_source)
+            jumped = True
+            continue
+        position += 1
+    return output
+
+
+def build_playback_order(measures: list[ET.Element]) -> list[PlaybackMeasure]:
+    """Unfold repeats, endings, and one conventional D.C./D.S. route."""
+    repeated = _build_repeat_order(measures)
+    navigation = _apply_jump_navigation(measures, repeated)
+    return navigation
+
+
 def lyric_verse(lyric: ET.Element) -> int:
     number = lyric.get("number", "")
     match = re.search(r"verse\s*(\d+)$", number, flags=re.IGNORECASE)
@@ -244,6 +422,13 @@ def lyric_verse(lyric: ET.Element) -> int:
 
 def lyric_signature(lyric: ET.Element) -> tuple[str, str]:
     return lyric.findtext("text", ""), lyric.findtext("elision", "")
+
+
+def _lyric_candidate_score(lyric: ET.Element) -> tuple[int, int, int]:
+    text = displayed_lyric_text(lyric).strip()
+    letters = re.sub(r"[^A-Za-zÁÉÍÓÚÜÑáéíóúüñ]", "", text)
+    pronounceable = bool(re.search(r"[AEIOUÁÉÍÓÚÜaeiouáéíóúü]", letters)) or text.casefold() == "y"
+    return (int(pronounceable), int(bool(text)), len(letters))
 
 
 def choose_single_lyric(
@@ -263,15 +448,12 @@ def choose_single_lyric(
     if selected_verse not in groups:
         selected_verse = sorted(groups)[0]
     candidates = groups[selected_verse]
-    selected = candidates[0]
+    selected = max(candidates, key=_lyric_candidate_score)
 
     signatures = {lyric_signature(candidate) for candidate in candidates}
     if len(candidates) > 1:
         if len(signatures) != 1:
-            texts = ", ".join(repr(item[0]) for item in sorted(signatures))
-            raise ValueError(
-                "Ambiguous duplicate lyrics in one verse on a single note: " + texts
-            )
+            stats.conflicting_lyrics_resolved += 1
         stats.duplicate_lyrics_removed += len(candidates) - 1
 
     verse_one = groups.get(1, [])
@@ -312,6 +494,27 @@ def clean_navigation(measure: ET.Element, stats: TransformStats) -> None:
         for child in list(barline):
             if child.tag == "bar-style" and child.text in {"heavy-light", "light-heavy"}:
                 barline.remove(child)
+
+    for direction in list(measure.findall("direction")):
+        for sound in direction.findall("sound"):
+            for attribute in NAVIGATION_ATTRIBUTES:
+                sound.attrib.pop(attribute, None)
+        for direction_type in direction.findall("direction-type"):
+            for child in list(direction_type):
+                if child.tag in {"segno", "coda"}:
+                    direction_type.remove(child)
+                elif child.tag == "words" and (
+                    re.search(r"\bD\.?\s*[CS]\.?\b|\bDa\s+Capo\b|\bDal\s+Segno\b", child.text or "", re.I)
+                    or re.fullmatch(r"\s*(?:Fine|Coda|Segno|To\s+Coda|Al\s+Coda|\ue047)\s*", child.text or "", re.I)
+                ):
+                    direction_type.remove(child)
+            if not list(direction_type):
+                direction.remove(direction_type)
+        for sound in list(direction.findall("sound")):
+            if not sound.attrib and not list(sound):
+                direction.remove(sound)
+        if not list(direction):
+            measure.remove(direction)
 
 
 def rewrite_parts(
@@ -1029,6 +1232,220 @@ def repair_hidden_rests(root: ET.Element) -> tuple[int, int]:
     return removed, revealed
 
 
+def _rest_values(duration: int, divisions: int) -> list[tuple[int, str, int]]:
+    """Write an exact duration using ordinary and dotted rest values."""
+    candidates = (
+        (divisions * 6, "whole", 1),
+        (divisions * 4, "whole", 0),
+        (divisions * 3, "half", 1),
+        (divisions * 2, "half", 0),
+        (divisions * 3 // 2, "quarter", 1),
+        (divisions, "quarter", 0),
+        (divisions * 3 // 4, "eighth", 1),
+        (divisions // 2, "eighth", 0),
+        (divisions * 3 // 8, "16th", 1),
+        (divisions // 4, "16th", 0),
+        (divisions * 3 // 16, "32nd", 1),
+        (divisions // 8, "32nd", 0),
+        (divisions * 3 // 32, "64th", 1),
+        (divisions // 16, "64th", 0),
+        (divisions * 3 // 64, "128th", 1),
+        (divisions // 32, "128th", 0),
+    )
+    values = sorted({value for value in candidates if value[0] > 0}, reverse=True)
+    result: list[tuple[int, str, int]] = []
+    remaining = duration
+    for value in values:
+        while remaining >= value[0]:
+            result.append(value)
+            remaining -= value[0]
+    if remaining:
+        raise ValueError(
+            f"Cannot write divisi rest duration {duration} with divisions={divisions}"
+        )
+    return result
+
+
+def _make_rest(
+    value: tuple[int, str, int],
+    voice: str,
+    staff: str | None = None,
+) -> ET.Element:
+    duration, note_type, dots = value
+    note = ET.Element("note")
+    ET.SubElement(note, "rest")
+    ET.SubElement(note, "duration").text = str(duration)
+    ET.SubElement(note, "voice").text = voice
+    ET.SubElement(note, "type").text = note_type
+    for _ in range(dots):
+        ET.SubElement(note, "dot")
+    if staff:
+        ET.SubElement(note, "staff").text = staff
+    return note
+
+
+def _forward_voice(items: list[ET.Element], index: int) -> str | None:
+    explicit = items[index].findtext("voice")
+    if explicit:
+        return explicit
+    for item in items[index + 1 :]:
+        if item.tag == "backup":
+            break
+        if item.tag == "note" and item.find("chord") is None:
+            return item.findtext("voice", "1")
+    for item in reversed(items[:index]):
+        if item.tag == "backup":
+            break
+        if item.tag == "note" and item.find("chord") is None:
+            return item.findtext("voice", "1")
+    return None
+
+
+def _pitch_value(note: ET.Element) -> int | None:
+    pitch = note.find("pitch")
+    if pitch is None:
+        return None
+    steps = {"C": 0, "D": 2, "E": 4, "F": 5, "G": 7, "A": 9, "B": 11}
+    step = pitch.findtext("step", "")
+    octave = pitch.findtext("octave")
+    if step not in steps or octave is None:
+        return None
+    alter = int(float(pitch.findtext("alter", "0")))
+    return (int(octave) + 1) * 12 + steps[step] + alter
+
+
+def _set_note_voice(note: ET.Element, voice: str, stem: str) -> None:
+    chord = note.find("chord")
+    if chord is not None:
+        note.remove(chord)
+    voice_node = note.find("voice")
+    if voice_node is None:
+        duration = note.find("duration")
+        voice_node = ET.Element("voice")
+        note.insert(list(note).index(duration) + 1 if duration is not None else 0, voice_node)
+    voice_node.text = voice
+    stem_node = note.find("stem")
+    if stem_node is not None:
+        stem_node.text = stem
+
+
+def _copy_missing_lyrics(target: ET.Element, source: ET.Element) -> None:
+    if target.findall("lyric") or not source.findall("lyric"):
+        return
+    for lyric in source.findall("lyric"):
+        target.append(copy.deepcopy(lyric))
+
+
+def _rewrite_chord_measure(measure: ET.Element, expected: int) -> bool:
+    """Rewrite a safe two-note chord stream as two complete explicit voices."""
+    items = list(measure)
+    notes = [item for item in items if item.tag == "note"]
+    if not any(note.find("chord") is not None for note in notes):
+        return False
+    if any(item.tag in {"backup", "forward"} for item in items):
+        return False
+    if len({note.findtext("voice", "1") for note in notes}) != 1:
+        return False
+    if len({note.findtext("staff", "1") for note in notes}) != 1:
+        return False
+    first = min(items.index(note) for note in notes)
+    last = max(items.index(note) for note in notes)
+    if any(item.tag != "note" for item in items[first : last + 1]):
+        return False
+
+    groups: list[list[ET.Element]] = []
+    for note in notes:
+        if note.find("chord") is None:
+            groups.append([note])
+        elif not groups:
+            return False
+        else:
+            groups[-1].append(note)
+    if any(len(group) > 2 for group in groups):
+        return False
+    if any(
+        len({int(note.findtext("duration", "0")) for note in group}) != 1
+        for group in groups
+    ):
+        return False
+    if sum(int(group[0].findtext("duration", "0")) for group in groups) != expected:
+        return False
+
+    upper_stream: list[ET.Element] = []
+    lower_stream: list[ET.Element] = []
+    for group in groups:
+        if len(group) == 1:
+            upper = copy.deepcopy(group[0])
+            lower = copy.deepcopy(group[0])
+        else:
+            values = [_pitch_value(note) for note in group]
+            if any(value is None for value in values):
+                return False
+            ordered = sorted(
+                zip(values, group),
+                key=lambda item: int(item[0]),
+                reverse=True,
+            )
+            upper = copy.deepcopy(ordered[0][1])
+            lower = copy.deepcopy(ordered[1][1])
+            lyric_source = next(
+                (note for note in group if note.findall("lyric")),
+                group[0],
+            )
+            _copy_missing_lyrics(upper, lyric_source)
+            _copy_missing_lyrics(lower, lyric_source)
+        _set_note_voice(upper, "1", "up")
+        _set_note_voice(lower, "2", "down")
+        upper_stream.append(upper)
+        lower_stream.append(lower)
+
+    backup = ET.Element("backup")
+    ET.SubElement(backup, "duration").text = str(expected)
+    measure[first : last + 1] = upper_stream + [backup] + lower_stream
+    return True
+
+
+def normalize_divisi_notation(root: ET.Element) -> tuple[int, int]:
+    """Use explicit voice1/voice2 notation and replace divisi forwards with rests."""
+    rests_written = 0
+    chord_measures_rewritten = 0
+    for part in root.findall("part"):
+        state: dict[str, int] = {}
+        for measure in part.findall("measure"):
+            expected = measure_length(measure, state)
+            if expected is None:
+                continue
+            if _rewrite_chord_measure(measure, expected):
+                chord_measures_rewritten += 1
+
+            items = list(measure)
+            voices = {
+                note.findtext("voice", "1")
+                for note in measure.findall("note")
+            }
+            if len(voices) < 2:
+                continue
+            divisions = state.get("divisions", 0)
+            if not divisions:
+                continue
+            for index, item in enumerate(items):
+                if item.tag != "forward":
+                    continue
+                voice = _forward_voice(items, index)
+                if not voice or voice not in voices:
+                    continue
+                duration = int(item.findtext("duration", "0"))
+                staff = item.findtext("staff")
+                insertion = list(measure).index(item)
+                rests = [
+                    _make_rest(value, voice, staff)
+                    for value in _rest_values(duration, divisions)
+                ]
+                measure[insertion : insertion + 1] = rests
+                rests_written += len(rests)
+    return rests_written, chord_measures_rewritten
+
+
 def normalize_vocal_parts(root: ET.Element) -> int:
     """Give Sibelius/Cantamus canonical vocal identities without transposing notes."""
     canonical = {
@@ -1440,6 +1857,7 @@ def write_report(
         f"- Marcadores de repetición/casillas eliminados: {stats.repeat_markers_removed}.",
         f"- Letras alternativas eliminadas después de asignarlas a su pasada: {stats.alternate_lyrics_removed}.",
         f"- Letras duplicadas con el mismo identificador eliminadas: {stats.duplicate_lyrics_removed}.",
+        f"- Conflictos de exportación de letra resueltos: {stats.conflicting_lyrics_resolved}.",
         f"- Prefijos de estrofa retirados (por ejemplo, `2.`): {stats.stanza_prefixes_removed}.",
         f"- Reemplazos fonéticos confirmados: {stats.phonetic_converted}.",
         f"- Candidatos fonéticos sin resolver o con estructura ambigua: {stats.phonetic_unresolved}.",
@@ -1450,6 +1868,8 @@ def write_report(
         f"- Identificadores de voces normalizados: {stats.vocal_parts_normalized}.",
         f"- Alturas de tenor corregidas una octava: {stats.tenor_octaves_repaired}.",
         f"- Extremos de ligadura sin pareja eliminados: {stats.dangling_ties_removed}.",
+        f"- Silencios explícitos agregados para completar voces de divisi: {stats.divisi_rests_written}.",
+        f"- Compases con divisi en acordes reescritos como voz 1/voz 2: {stats.chord_divisi_measures_rewritten}.",
         "- Los guiones bajos se conservaron: Cantamus los admite como elisión.",
         "",
         "## Comprobación contra la guía",
@@ -1613,12 +2033,6 @@ def main() -> None:
         raise ValueError("No score parts found")
 
     before = audit(root)
-    navigation = navigation_instructions(root)
-    if navigation:
-        raise ValueError(
-            "Found D.C., D.S., Coda, Segno or Fine navigation; unfold that "
-            "route manually before using this script"
-        )
     swing_measures = (
         0
         if args.no_swing
@@ -1628,6 +2042,7 @@ def main() -> None:
     hidden_revealed = 0
     if not args.no_ghost_fixes:
         ghost_removed, hidden_revealed = repair_hidden_rests(root)
+    divisi_rests_written, chord_divisi_measures_rewritten = normalize_divisi_notation(root)
     tenor_octaves_repaired = repair_tenor_octave(root)
     tempo_added = ensure_initial_tempo(root, 100)
     reference_measures = parts[0].findall("measure")
@@ -1648,6 +2063,8 @@ def main() -> None:
     stats.default_tempo_added = tempo_added
     stats.ghost_rests_removed = ghost_removed
     stats.hidden_rests_revealed = hidden_revealed
+    stats.divisi_rests_written = divisi_rests_written
+    stats.chord_divisi_measures_rewritten = chord_divisi_measures_rewritten
     stats.tenor_octaves_repaired = tenor_octaves_repaired
     stats.dangling_ties_removed = repair_dangling_ties(root)
     if bilingual_config:
@@ -1702,6 +2119,8 @@ def main() -> None:
         f" hidden_rests_revealed={stats.hidden_rests_revealed}"
         f" tenor_octaves_repaired={stats.tenor_octaves_repaired}"
         f" dangling_ties_removed={stats.dangling_ties_removed}"
+        f" divisi_rests_written={stats.divisi_rests_written}"
+        f" chord_divisi_measures_rewritten={stats.chord_divisi_measures_rewritten}"
     )
     print(f"output={args.output}")
     print(f"report={report_path}")

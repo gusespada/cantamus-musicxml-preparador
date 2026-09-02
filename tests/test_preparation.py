@@ -1,7 +1,9 @@
 import importlib.util
 import sys
+import tempfile
 import unittest
 import xml.etree.ElementTree as ET
+import zipfile
 from pathlib import Path
 
 
@@ -59,6 +61,58 @@ def score(parts: list[tuple[str, str, str]]) -> ET.Element:
 
 
 class PreparationRulesTest(unittest.TestCase):
+    def test_musescore_mxl_is_read_from_its_declared_rootfile(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "score.mxl"
+            with zipfile.ZipFile(source, "w") as archive:
+                archive.writestr(
+                    "META-INF/container.xml",
+                    '<container><rootfiles><rootfile full-path="score.xml"/></rootfiles></container>',
+                )
+                archive.writestr(
+                    "score.xml",
+                    '<score-partwise><part-list/><part id="P1"><measure number="1"/></part></score-partwise>',
+                )
+            root = MODULE.parse_tree(source).getroot()
+            self.assertEqual(root.tag, "score-partwise")
+            self.assertEqual(root.find("part/measure").get("number"), "1")
+
+    def test_dc_al_fine_is_unfolded_and_stops_at_fine_on_second_pass(self):
+        measures = ET.fromstring("""
+          <part>
+            <measure number="1"/><measure number="2"/>
+            <measure number="3"><direction><direction-type><words>Fine</words></direction-type><sound fine="yes"/></direction></measure>
+            <measure number="4"/>
+            <measure number="5"><direction><direction-type><words>D.C. al Fine</words></direction-type><sound dacapo="yes"/></direction></measure>
+          </part>
+        """).findall("measure")
+        playback = MODULE.build_playback_order(measures)
+        self.assertEqual([item.source_index for item in playback], [0, 1, 2, 3, 4, 0, 1, 2])
+        self.assertEqual([item.repeat_pass for item in playback], [1, 1, 1, 1, 1, 2, 2, 2])
+
+    def test_ds_is_unfolded_from_the_segno(self):
+        measures = ET.fromstring("""
+          <part>
+            <measure number="1"/>
+            <measure number="2"><direction><direction-type><segno/></direction-type><sound segno="S1"/></direction></measure>
+            <measure number="3"/><measure number="4"/>
+            <measure number="5"><direction><direction-type><words>D.S.</words></direction-type><sound dalsegno="S1"/></direction></measure>
+          </part>
+        """).findall("measure")
+        playback = MODULE.build_playback_order(measures)
+        self.assertEqual([item.source_index for item in playback], [0, 1, 2, 3, 4, 1, 2, 3, 4])
+
+    def test_conflicting_sibelius_lyric_fragments_are_resolved(self):
+        note = ET.fromstring("""
+          <note><lyric number="part1verse1"><text>l</text></lyric>
+          <lyric number="part1verse1"><text>a</text></lyric></note>
+        """)
+        stats = MODULE.TransformStats()
+        MODULE.choose_single_lyric(note, 1, stats)
+        self.assertEqual(note.findtext("lyric/text"), "a")
+        self.assertEqual(len(note.findall("lyric")), 1)
+        self.assertEqual(stats.conflicting_lyrics_resolved, 1)
+
     def test_swing_mark_in_one_part_converts_all_parts_and_sets_compound_tempo(self):
         root = score([("P1", "soprano", ""), ("P2", "tenor", "")])
         self.assertEqual(MODULE.convert_marked_swing(root), 1)
@@ -88,6 +142,44 @@ class PreparationRulesTest(unittest.TestCase):
         required = root.find("part[2]//note[rest]")
         self.assertIsNotNone(required)
         self.assertIsNone(required.get("print-object"))
+
+    def test_divisi_forwards_are_rewritten_as_explicit_rests(self):
+        root = ET.fromstring("""
+          <score-partwise><part-list><score-part id="P1"><part-name>Alto</part-name></score-part></part-list>
+          <part id="P1"><measure number="1">
+            <attributes><divisions>4</divisions><time><beats>4</beats><beat-type>4</beat-type></time></attributes>
+            <note><pitch><step>C</step><octave>4</octave></pitch><duration>16</duration><voice>1</voice><type>whole</type></note>
+            <backup><duration>16</duration></backup>
+            <forward><duration>4</duration></forward>
+            <note><pitch><step>E</step><octave>4</octave></pitch><duration>12</duration><voice>2</voice><type>half</type><dot/></note>
+          </measure></part></score-partwise>
+        """)
+        self.assertEqual(MODULE.normalize_divisi_notation(root), (1, 0))
+        self.assertFalse(root.findall(".//forward"))
+        rest = root.find(".//note[rest]")
+        self.assertEqual(rest.findtext("duration"), "4")
+        self.assertEqual(rest.findtext("voice"), "2")
+        self.assertEqual(MODULE.audit(root)["incomplete_divisi_voices"], [])
+
+    def test_two_note_chords_are_rewritten_as_two_complete_voices(self):
+        root = ET.fromstring("""
+          <score-partwise><part-list><score-part id="P1"><part-name>Alto</part-name></score-part></part-list>
+          <part id="P1"><measure number="1">
+            <attributes><divisions>4</divisions><time><beats>4</beats><beat-type>4</beat-type></time></attributes>
+            <note><pitch><step>C</step><octave>4</octave></pitch><duration>8</duration><voice>1</voice><type>half</type><lyric><text>la</text></lyric></note>
+            <note><chord/><pitch><step>E</step><octave>4</octave></pitch><duration>8</duration><voice>1</voice><type>half</type></note>
+            <note><pitch><step>G</step><octave>4</octave></pitch><duration>8</duration><voice>1</voice><type>half</type><lyric><text>luz</text></lyric></note>
+          </measure></part></score-partwise>
+        """)
+        self.assertEqual(MODULE.normalize_divisi_notation(root), (0, 1))
+        self.assertFalse(root.findall(".//chord"))
+        self.assertEqual(
+            MODULE.note_duration_by_voice(root.find("part/measure")),
+            {"1": 16, "2": 16},
+        )
+        voice_two = [note for note in root.findall(".//note") if note.findtext("voice") == "2"]
+        self.assertEqual([note.findtext("pitch/step") for note in voice_two], ["C", "G"])
+        self.assertEqual([note.findtext("lyric/text") for note in voice_two], ["la", "luz"])
 
     def test_vocal_identity_fix_preserves_display_name_and_pitch(self):
         root = score([("P1", "tenor", ""), ("P2", "bajo", "")])
