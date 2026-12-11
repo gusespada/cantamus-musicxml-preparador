@@ -957,6 +957,8 @@ def convert_marked_swing(root: ET.Element, *, force: bool = False) -> int:
                 target = SWING_METERS[meter]
                 attributes.find("time/beats").text = str(target[0])
                 attributes.find("time/beat-type").text = str(target[1])
+                # El símbolo C/¢ solo vale para 4/4 y 2/2: en 12/8 o 6/8 se escribe la cifra.
+                attributes.find("time").attrib.pop("symbol", None)
             if part_index == 0:
                 converted += 1
     return converted
